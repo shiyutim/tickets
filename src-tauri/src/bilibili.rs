@@ -1,4 +1,5 @@
 use crate::{
+    bilibili_guard::{SubmissionGuard, CHECK_ORDER},
     clock,
     http::{self, first, number, string, Account},
     tasks::{Outcome, TaskContext},
@@ -300,22 +301,93 @@ fn is_terminal(errno: i64) -> bool {
     )
 }
 
-pub fn created_order(response: &Value) -> Option<String> {
-    if code(response) != 0 || string(first(response, &["msg", "message"])).contains("defaultBBR") {
+fn integer(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn order_code(response: &Value) -> Option<i64> {
+    let fields = ["errno", "code"];
+    let code = integer(first(response, &fields))?;
+    if fields.iter().any(|key| {
+        response
+            .get(key)
+            .is_some_and(|value| integer(value) != Some(code))
+    }) {
         return None;
     }
-    let id = string(first(&response["data"], &["orderId", "order_id"]));
-    if id.is_empty() || id == "0" || !id.bytes().all(|b| b.is_ascii_digit()) {
-        None
-    } else {
-        Some(id)
+    Some(code)
+}
+
+fn requires_review(response: &Value) -> bool {
+    let message = string(first(response, &["msg", "message"]));
+    [
+        "defaultBBR",
+        "限购",
+        "未支付",
+        "重复下单",
+        "人机",
+        "验证码",
+        "请验证",
+        "风控",
+        "登录",
+    ]
+    .iter()
+    .any(|hint| message.contains(hint))
+}
+
+pub fn created_order(response: &Value) -> Option<String> {
+    if order_code(response) != Some(0) || response["success"] == false || requires_review(response)
+    {
+        return None;
+    }
+    let fields = ["orderId", "order_id"];
+    let data = &response["data"];
+    let id = string(first(data, &fields));
+    if fields
+        .iter()
+        .any(|key| data.get(key).is_some_and(|value| string(value) != id))
+    {
+        return None;
+    }
+    (id.bytes().all(|b| b.is_ascii_digit()) && id.bytes().any(|b| b != b'0')).then_some(id)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Submission {
+    Created(String),
+    Rejected,
+    NeedsAction(String),
+    Unknown,
+}
+
+fn submission_result(result: Result<Value, String>) -> Submission {
+    let Ok(response) = result else {
+        return Submission::Unknown;
+    };
+    if let Some(id) = created_order(&response) {
+        return Submission::Created(id);
+    }
+    if response.get("success").is_some_and(|value| value != &false)
+        || !first(&response["data"], &["orderId", "order_id"]).is_null()
+    {
+        return Submission::Unknown;
+    }
+    match order_code(&response) {
+        Some(100009) if !requires_review(&response) => Submission::Rejected,
+        Some(code) if is_terminal(code) => Submission::NeedsAction(message(&response)),
+        _ => Submission::Unknown,
     }
 }
 
 pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
     let config: Config =
         serde_json::from_value(context.request.config.clone()).map_err(|_| "任务参数无效")?;
+    let guard_path = crate::tasks::bilibili_guard_path(&context.app)?;
+    if SubmissionGuard::pending(&guard_path)? {
+        return Ok(Outcome::action(CHECK_ORDER, ORDERS.into()));
+    }
     let client = http::client(&config.account, SHOW)?;
+    let order_client = http::order_client(&config.account, SHOW)?;
     let page = format!(
         "{MALL}/neul-next/ticket-renovation/detail.html?id={}",
         config.project_id
@@ -367,14 +439,18 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
                 .json(&json!({
                     "project_id": config.project_id, "screen_id": config.screen_id, "sku_id": config.sku_id,
                     "count": config.count, "order_type": 1, "buyer_info": config.buyers,
-                    "ignoreRequestLimit": true, "ticket_agent": "", "newRisk": true,
+                    "ticket_agent": "", "newRisk": true,
                     "requestSource": "neul-next", "token": credentials["ctoken"], "csrf": csrf,
                 })), &user_agent).await?;
-            if code(&response) == 0 && !string(&response["data"]["token"]).is_empty() {
+            if order_code(&response) == Some(0)
+                && response["success"] != false
+                && !requires_review(&response)
+                && !string(&response["data"]["token"]).is_empty()
+            {
                 prepared = response["data"].clone();
             } else {
                 last_error = message(&response);
-                if is_terminal(code(&response)) {
+                if is_terminal(code(&response)) || requires_review(&response) {
                     return Ok(Outcome::action(last_error, page));
                 }
             }
@@ -392,7 +468,7 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
                 ))
             );
             context.report("running", "正在提交订单", attempt, None);
-            let response = http::json_with_user_agent(client.post(format!("{SHOW}/api/ticket/order/createV2"))
+            let request = order_client.post(format!("{SHOW}/api/ticket/order/createV2"))
                 .query(&[("project_id", config.project_id.to_string()), ("ptoken", ptoken.clone())])
                 .json(&json!({
                     "project_id": config.project_id, "screen_id": config.screen_id, "sku_id": config.sku_id,
@@ -403,68 +479,50 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
                     "timestamp": clock::now_ms() + context.request.offset_ms, "device_id": device_id,
                     "again": 1, "newRisk": true, "requestSource": "neul-next", "csrf": csrf,
                     "orderCreateUrl": format!("{SHOW}/api/ticket/order/createV2"),
-                })), &user_agent).await;
-            let response = match response {
-                Ok(value) => value,
-                Err(_) => {
-                    return Ok(Outcome::action(
-                        "订单请求结果未确认，请先检查官方订单页，避免重复下单",
-                        ORDERS.into(),
-                    ))
+                }));
+            let (guard, response) = SubmissionGuard::start(&guard_path, || {
+                http::json_with_user_agent(request, &user_agent)
+            })?;
+            match submission_result(response.await) {
+                Submission::Created(order_id) => {
+                    let url = format!("{SHOW}/platform/orderDetail.html?order_id={order_id}");
+                    context.report(
+                        "running",
+                        "订单已创建，正在确认支付入口",
+                        attempt,
+                        Some(url.clone()),
+                    );
+                    let cleanup = guard.confirmed();
+                    let pay = http::json(
+                        client
+                            .get(format!("{SHOW}/api/ticket/order/getPayParam"))
+                            .query(&[("order_id", &order_id)]),
+                    )
+                    .await;
+                    let message = if pay.as_ref().is_ok_and(|r| code(r) == 0) {
+                        "订单已创建，请前往会员购完成支付"
+                    } else {
+                        "订单已创建，支付信息暂不可用，请在官方订单详情中确认"
+                    };
+                    return Ok(Outcome {
+                        status: "succeeded",
+                        message: match cleanup {
+                            Ok(()) => message.into(),
+                            Err(error) => format!("{message}。{error}"),
+                        },
+                        order_url: Some(url),
+                    });
                 }
-            };
-            if let Some(order_id) = created_order(&response) {
-                let url = format!("{SHOW}/platform/orderDetail.html?order_id={order_id}");
-                context.report(
-                    "running",
-                    "订单已创建，正在确认支付入口",
-                    attempt,
-                    Some(url.clone()),
-                );
-                let pay = http::json(
-                    client
-                        .get(format!("{SHOW}/api/ticket/order/getPayParam"))
-                        .query(&[("order_id", &order_id)]),
-                )
-                .await;
-                let message = if pay.as_ref().is_ok_and(|r| code(r) == 0) {
-                    "订单已创建，请前往会员购完成支付"
-                } else {
-                    "订单已创建，支付信息暂不可用，请在官方订单详情中确认"
-                };
-                return Ok(Outcome {
-                    status: "succeeded",
-                    message: message.into(),
-                    order_url: Some(url),
-                });
+                Submission::NeedsAction(message) => {
+                    guard.confirmed()?;
+                    return Ok(Outcome::action(message, ORDERS.into()));
+                }
+                Submission::Unknown => return Ok(Outcome::action(CHECK_ORDER, ORDERS.into())),
+                Submission::Rejected => {
+                    guard.confirmed()?;
+                    last_error = "库存不足".into();
+                }
             }
-            let errno = code(&response);
-            last_error = message(&response);
-            if is_terminal(errno) {
-                let order_id = string(first(&response["data"], &["orderId", "order_id"]));
-                let url = if !order_id.is_empty() && order_id.bytes().all(|c| c.is_ascii_digit()) {
-                    format!("{SHOW}/platform/orderDetail.html?order_id={order_id}")
-                } else if matches!(errno, 100003 | 100048 | 100079) {
-                    ORDERS.into()
-                } else {
-                    page
-                };
-                return Ok(Outcome::action(last_error, url));
-            }
-            if errno == 0 && !string(first(&response, &["msg", "message"])).contains("defaultBBR") {
-                return Ok(Outcome::action(
-                    "接口未返回有效订单编号，请先检查官方订单页",
-                    ORDERS.into(),
-                ));
-            }
-            if errno == 100051 {
-                prepared = Value::Null;
-            }
-            let delay = if matches!(errno, 3 | 221 | 900001 | 900002) {
-                context.request.interval_ms.max(3000)
-            } else {
-                context.request.interval_ms
-            };
             context.report(
                 "running",
                 format!("{last_error}；等待下一次尝试"),
@@ -472,7 +530,7 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
                 None,
             );
             if attempt < context.request.max_attempts {
-                context.pause(delay).await;
+                context.pause(context.request.interval_ms).await;
             }
         } else {
             context.report(
@@ -530,6 +588,36 @@ mod tests {
         assert!(is_terminal(100044));
         assert!(is_terminal(100048));
         assert!(!is_terminal(100051));
+    }
+
+    #[test]
+    fn submission_only_releases_the_gate_for_recognized_results() {
+        assert_eq!(
+            submission_result(Err("mock timeout".into())),
+            Submission::Unknown
+        );
+        for response in [
+            json!({"code":42}),
+            json!({"code":0,"data":{}}),
+            json!({"code":0,"msg":"defaultBBR"}),
+            json!({"code":0,"errno":100009}),
+            json!({"code":100009,"msg":"请验证账号"}),
+            json!({"code":100009,"data":{"order_id":1}}),
+        ] {
+            assert_eq!(submission_result(Ok(response)), Submission::Unknown);
+        }
+        assert_eq!(
+            submission_result(Ok(json!({"code":100009}))),
+            Submission::Rejected
+        );
+        assert!(matches!(
+            submission_result(Ok(json!({"code":100044}))),
+            Submission::NeedsAction(_)
+        ));
+        assert_eq!(
+            submission_result(Ok(json!({"code":0,"data":{"order_id":1}}))),
+            Submission::Created("1".into())
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ pub mod utils;
 pub mod version;
 
 pub mod bilibili;
+mod bilibili_guard;
 pub mod clock;
 pub mod dm;
 pub mod http;

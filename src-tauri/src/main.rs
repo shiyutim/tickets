@@ -28,6 +28,8 @@ fn main() {
             bilibili::bili_addresses,
             bilibili::bili_screens,
             tasks::start_ticket_task,
+            tasks::bilibili_order_pending,
+            tasks::acknowledge_bilibili_order,
             notifications::test_wechat_notification,
             notifications::get_wechat_status,
             notifications::start_wechat_login,
