@@ -1,12 +1,12 @@
 <script setup>
 import { reactive, ref, computed, watch, nextTick } from "vue";
-import { Message } from "@arco-design/web-vue";
+import { Message, Modal } from "@arco-design/web-vue";
 import UiIcon from "./common/UiIcon.vue";
 import BiliProjectSearch from "./BiliProjectSearch.vue";
 import MonitorControls from "./MonitorControls.vue";
 import TaskStatus from "./TaskStatus.vue";
 import { platforms, projectId, normalizeBili, normalizeDamai, normalizeDamaiTickets, biliScreens, maskId, money, timestamp, beijingInput, validateSelection } from "../services/platforms";
-import { runtime, readLocal, saveLocal, call, record, currentTask, isActive, startTask, syncClock, openExternal, errorText } from "../services/runtime";
+import { runtime, desktop, readLocal, saveLocal, call, record, currentTask, isActive, startTask, syncClock, openExternal, errorText } from "../services/runtime";
 import { damaiCredentials } from "../services/credentials";
 import { cleanAccountDraft, resolveAccount } from "../services/accounts";
 import { proxyAccount, proxyProblem } from "../services/proxies";
@@ -17,6 +17,8 @@ const emit = defineEmits(["created", "busy"]);
 const monitoring = computed(() => props.monitoring);
 const meta = platforms[props.platform];
 const isBili = props.platform === "bilibili";
+const biliPurchase = isBili && !props.monitoring;
+const pendingOrder = ref(false);
 const draftKey = `tickets.${props.monitoring ? "monitor-draft" : "draft"}.${props.platform}`;
 const saved = cleanAccountDraft(readLocal(draftKey, {}));
 const form = reactive({
@@ -71,6 +73,30 @@ watch(() => [form.url, selectedAccount.value?.id, selectedAccount.value?.cookie,
     screenId.value = ""; ticketId.value = ""; form.buyers = []; form.address = ""; form.date = "";
     error.value = ""; buyerError.value = ""; addressError.value = "";
 });
+if (biliPurchase) {
+    watch(() => [runtime.ready, running.value, task.value?.status], refreshPendingOrder, { immediate: true });
+}
+
+async function refreshPendingOrder() {
+    if (!desktop || !runtime.ready || running.value) return;
+    try { pendingOrder.value = await call("bilibili_order_pending"); }
+    catch (value) { error.value = errorText(value); }
+}
+
+function acknowledgeOrder() {
+    Modal.confirm({
+        title: "确认已核对官方订单",
+        content: "请先在会员购官方订单页核对订单和待支付情况。确认后只解除本机的待核对状态。",
+        okText: "我已核对",
+        async onOk() {
+            try {
+                await call("acknowledge_bilibili_order");
+                await refreshPendingOrder();
+            } catch (value) { error.value = errorText(value); }
+        },
+    });
+}
+
 watch(() => runtime.clock, sample => { if (sample && !locked.value) form.offsetMs = sample.offsetMs; });
 
 function fail(value, title = "加载失败") {
@@ -211,7 +237,7 @@ async function startMonitor(options) {
 }
 
 async function start() {
-    if (locked.value) return;
+    if (locked.value || (biliPurchase && pendingOrder.value)) return;
     if (form.useProxy) {
         const problem = proxyProblem(runtime.settings, runtime.subscriptions);
         if (problem) { error.value = problem; return; }
@@ -239,7 +265,10 @@ async function start() {
             startAt: form.scheduled ? timestamp(form.startAt) : 0, offsetMs: Number(form.offsetMs || 0),
             maxAttempts: form.maxAttempts, intervalMs: form.intervalMs, config,
         });
-    } catch (value) { fail(value, "任务启动失败"); }
+    } catch (value) {
+        fail(value, "任务启动失败");
+        if (biliPurchase) await refreshPendingOrder();
+    }
     finally { starting.value = false; }
 }
 </script>
@@ -249,6 +278,11 @@ async function start() {
         <div v-if="!monitoring" class="page-heading"><div><div v-if="!isBili" class="eyebrow">TICKET WORKSPACE <span>/ 01</span></div><h1>{{ meta.name }}<span v-if="isBili" class="heading-suffix">会员购</span><span v-else class="heading-suffix">购票工作台</span></h1><p v-if="!isBili">{{ meta.subtitle }}，为下一场期待做好准备。</p></div><button class="button secondary" @click="openExternal(meta.orders)">我的订单<UiIcon name="launch" /></button></div>
         <div v-if="!isBili" class="workflow"><span :class="{ done: project }"><b><UiIcon v-if="project" name="check" /><template v-else>01</template></b>连接账号与活动</span><i></i><span :class="{ current: project, done: ticket }"><b><UiIcon v-if="ticket" name="check" /><template v-else>02</template></b>选择场次与票档</span><i></i><span :class="{ current: ticket, done: running }"><b>03</b>{{ monitoring ? '设置并开始监控' : '确认并开始购票' }}</span></div>
         <div v-if="error" class="notice error" role="alert"><UiIcon name="info" /><span>{{ error }}</span><button aria-label="关闭提示" class="icon-button" @click="error = ''"><UiIcon name="close" /></button></div>
+        <div v-if="biliPurchase && pendingOrder && !running" class="notice error" role="alert">
+            <span>上次提交结果待核对。请在会员购官方订单页核对后确认。</span>
+            <button class="button secondary small" @click="openExternal(meta.orders)">查看官方订单</button>
+            <button class="button secondary small" @click="acknowledgeOrder">我已核对</button>
+        </div>
         <div class="workbench-grid">
             <div class="connection-column">
                 <section class="panel connection-panel" aria-label="连接活动">
@@ -318,7 +352,7 @@ async function start() {
                         <div class="three-fields space-top"><div class="field"><label class="field-label" :for="`${platform}-attempts`">最多尝试 / 次</label><input :id="`${platform}-attempts`" class="text-input" type="number" v-model.number="form.maxAttempts" min="1" max="100" :disabled="locked" /></div><div class="field"><label class="field-label" :for="`${platform}-interval`">重试间隔 / ms</label><input :id="`${platform}-interval`" class="text-input" type="number" v-model.number="form.intervalMs" min="300" max="60000" step="100" :disabled="locked" /></div><div class="field"><label class="field-label" :for="`${platform}-offset`">修正时间 / ms</label><input :id="`${platform}-offset`" class="text-input" type="number" v-model.number="form.offsetMs" min="-86400000" max="86400000" :disabled="locked" /></div></div>
                         <p class="field-hint">修正值 = 服务器时间 − 本机时间。任务开始后可切换平台，请保持电脑唤醒。</p>
                         <p class="field-hint">{{ runtime.settings.wechat.enabled ? '已启用微信提醒：订单创建成功后发送待支付通知。新任务使用启动时已保存的通知设置。' : '当前仅在应用内提醒。可在设置中启用微信购票与余票提醒。' }} <router-link to="/settings">通知设置 →</router-link></p>
-                        <div class="purchase-footer"><div><small>预计总额</small><strong><span>¥</span> {{ money((ticket?.price || 0) * form.count) }}</strong></div><button class="button primary" :disabled="locked || !ticket || screen?.disabled || ticket.disabled || !runtime.ready || ticketLoading" @click="start"><UiIcon :name="starting ? 'refresh' : 'play'" :class="{ spinning: starting }" />{{ starting ? '正在准备…' : running ? '任务进行中' : form.scheduled ? '创建预约任务' : '开始购票' }}</button></div><small class="field-hint">创建订单后请在官方页面及时支付。</small>
+                        <div class="purchase-footer"><div><small>预计总额</small><strong><span>¥</span> {{ money((ticket?.price || 0) * form.count) }}</strong></div><button class="button primary" :disabled="locked || (biliPurchase && pendingOrder) || !ticket || screen?.disabled || ticket.disabled || !runtime.ready || ticketLoading" @click="start"><UiIcon :name="starting ? 'refresh' : 'play'" :class="{ spinning: starting }" />{{ starting ? '正在准备…' : running ? '任务进行中' : form.scheduled ? '创建预约任务' : '开始购票' }}</button></div><small class="field-hint">创建订单后请在官方页面及时支付。</small>
                     </section>
                 </template>
             </div>

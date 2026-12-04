@@ -20,6 +20,14 @@ pub struct Account {
 }
 
 pub fn client(account: &Account, origin: &str) -> Result<Client, String> {
+    account_client(account, origin, false)
+}
+
+pub fn order_client(account: &Account, origin: &str) -> Result<Client, String> {
+    account_client(account, origin, true)
+}
+
+fn account_client(account: &Account, origin: &str, order: bool) -> Result<Client, String> {
     if account.cookie.trim().is_empty() {
         return Err("请先填写 Cookie".into());
     }
@@ -48,6 +56,11 @@ pub fn client(account: &Account, origin: &str) -> Result<Client, String> {
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15));
+    if order {
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .http1_only();
+    }
     let proxy_address = if account.subscription_id.trim().is_empty() {
         account.proxy.trim().to_string()
     } else {
@@ -151,6 +164,34 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn order_client_does_not_replay_a_redirected_post() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            let received = socket.read(&mut request).await.unwrap();
+            assert!(request[..received].starts_with(b"POST /create "));
+            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let account = Account {
+            cookie: "session=mock".into(),
+            proxy: String::new(),
+            subscription_id: String::new(),
+            subscription_node_id: String::new(),
+        };
+        let client = order_client(&account, &origin).unwrap();
+        let response = json(client.post(format!("{origin}/create"))).await;
+        assert_eq!(response, Err("服务器返回 HTTP 307".into()));
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn requests_refresh_user_agent_and_preserve_explicit_fingerprint() {

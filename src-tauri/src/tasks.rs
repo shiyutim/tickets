@@ -1,5 +1,7 @@
 use crate::{
-    bilibili, clock, dm, monitor,
+    bilibili,
+    bilibili_guard::{SubmissionGuard, CHECK_ORDER},
+    clock, dm, monitor,
     notifications::{self, WechatConfig},
 };
 use serde::{Deserialize, Serialize};
@@ -400,6 +402,35 @@ where
     publish(&outcome, Some(status));
 }
 
+pub(crate) fn bilibili_guard_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app
+        .path_resolver()
+        .app_data_dir()
+        .ok_or("无法找到应用数据目录")?
+        .join("bilibili-submission.pending"))
+}
+
+#[tauri::command]
+pub fn bilibili_order_pending(app: AppHandle) -> Result<bool, String> {
+    SubmissionGuard::pending(&bilibili_guard_path(&app)?)
+}
+
+#[tauri::command]
+pub fn acknowledge_bilibili_order(
+    app: AppHandle,
+    state: State<'_, TaskManager>,
+) -> Result<(), String> {
+    let tasks = state.tasks.lock().map_err(|_| "任务状态不可用")?;
+    if tasks.values().any(|entry| {
+        entry.snapshot.platform == "bilibili"
+            && entry.snapshot.mode != "monitor"
+            && entry.snapshot.active()
+    }) {
+        return Err("请等待会员购任务停止后再确认".into());
+    }
+    SubmissionGuard::acknowledge(&bilibili_guard_path(&app)?)
+}
+
 #[tauri::command]
 pub fn start_ticket_task(
     app: AppHandle,
@@ -408,6 +439,12 @@ pub fn start_ticket_task(
 ) -> Result<TaskSnapshot, String> {
     pin_subscription_proxy(&mut request.config)?;
     validate(&request)?;
+    if request.platform == "bilibili"
+        && request.mode != "monitor"
+        && bilibili_order_pending(app.clone())?
+    {
+        return Err(CHECK_ORDER.into());
+    }
     if request.mode == "monitor" {
         let config: crate::notifications::WechatConfig = serde_json::from_value(
             request
@@ -454,6 +491,10 @@ pub fn start_ticket_task(
                             message: "余票监控已停止".into(),
                             order_url: None,
                         }
+                    } else if context.request.platform == "bilibili"
+                        && bilibili_order_pending(context.app.clone()).unwrap_or(true)
+                    {
+                        Outcome::action(CHECK_ORDER, order_list_url("bilibili").into())
                     } else {
                         let known_order = context.manager.tasks.lock().ok().and_then(|tasks| {
                             tasks
