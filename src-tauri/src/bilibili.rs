@@ -318,21 +318,29 @@ fn order_code(response: &Value) -> Option<i64> {
     Some(code)
 }
 
+fn contains_default_bbr(response: &Value) -> bool {
+    ["msg", "message"].iter().any(|key| {
+        response[*key]
+            .as_str()
+            .is_some_and(|message| message.contains("defaultBBR"))
+    })
+}
+
 fn requires_review(response: &Value) -> bool {
     let message = string(first(response, &["msg", "message"]));
-    [
-        "defaultBBR",
-        "限购",
-        "未支付",
-        "重复下单",
-        "人机",
-        "验证码",
-        "请验证",
-        "风控",
-        "登录",
-    ]
-    .iter()
-    .any(|hint| message.contains(hint))
+    contains_default_bbr(response)
+        || [
+            "限购",
+            "未支付",
+            "重复下单",
+            "人机",
+            "验证码",
+            "请验证",
+            "风控",
+            "登录",
+        ]
+        .iter()
+        .any(|hint| message.contains(hint))
 }
 
 pub fn created_order(response: &Value) -> Option<String> {
@@ -356,7 +364,7 @@ pub fn created_order(response: &Value) -> Option<String> {
 enum Submission {
     Created(String),
     Rejected,
-    NeedsAction(String),
+    NeedsAction(i64, String),
     Unknown,
 }
 
@@ -364,6 +372,9 @@ fn submission_result(result: Result<Value, String>) -> Submission {
     let Ok(response) = result else {
         return Submission::Unknown;
     };
+    if contains_default_bbr(&response) {
+        return Submission::Unknown;
+    }
     if let Some(id) = created_order(&response) {
         return Submission::Created(id);
     }
@@ -374,18 +385,22 @@ fn submission_result(result: Result<Value, String>) -> Submission {
     }
     match order_code(&response) {
         Some(100009) if !requires_review(&response) => Submission::Rejected,
-        Some(code) if is_terminal(code) => Submission::NeedsAction(message(&response)),
+        Some(code) if is_terminal(code) => Submission::NeedsAction(code, message(&response)),
         _ => Submission::Unknown,
     }
 }
 
-pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
+fn terminal_action_url(code: i64, page: &str) -> &str {
+    if matches!(code, 100003 | 100048 | 100079) {
+        ORDERS
+    } else {
+        page
+    }
+}
+
+pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Outcome, String> {
     let config: Config =
         serde_json::from_value(context.request.config.clone()).map_err(|_| "任务参数无效")?;
-    let guard_path = crate::tasks::bilibili_guard_path(&context.app)?;
-    if SubmissionGuard::pending(&guard_path)? {
-        return Ok(Outcome::action(CHECK_ORDER, ORDERS.into()));
-    }
     let client = http::client(&config.account, SHOW)?;
     let order_client = http::order_client(&config.account, SHOW)?;
     let page = format!(
@@ -480,9 +495,7 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
                     "again": 1, "newRisk": true, "requestSource": "neul-next", "csrf": csrf,
                     "orderCreateUrl": format!("{SHOW}/api/ticket/order/createV2"),
                 }));
-            let (guard, response) = SubmissionGuard::start(&guard_path, || {
-                http::json_with_user_agent(request, &user_agent)
-            })?;
+            let response = guard.start(|| http::json_with_user_agent(request, &user_agent))?;
             match submission_result(response.await) {
                 Submission::Created(order_id) => {
                     let url = format!("{SHOW}/platform/orderDetail.html?order_id={order_id}");
@@ -513,9 +526,12 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
                         order_url: Some(url),
                     });
                 }
-                Submission::NeedsAction(message) => {
+                Submission::NeedsAction(code, message) => {
                     guard.confirmed()?;
-                    return Ok(Outcome::action(message, ORDERS.into()));
+                    return Ok(Outcome::action(
+                        message,
+                        terminal_action_url(code, &page).into(),
+                    ));
                 }
                 Submission::Unknown => return Ok(Outcome::action(CHECK_ORDER, ORDERS.into())),
                 Submission::Rejected => {
@@ -612,12 +628,66 @@ mod tests {
         );
         assert!(matches!(
             submission_result(Ok(json!({"code":100044}))),
-            Submission::NeedsAction(_)
+            Submission::NeedsAction(100044, _)
         ));
         assert_eq!(
             submission_result(Ok(json!({"code":0,"data":{"order_id":1}}))),
             Submission::Created("1".into())
         );
+    }
+
+    #[test]
+    fn terminal_actions_link_to_the_project_or_existing_orders() {
+        let page = "https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id=123";
+        for (codes, expected) in [
+            (
+                &[100044, -352, 100034, -101, -111, 100016, 100017, 100039][..],
+                page,
+            ),
+            (&[100003, 100048, 100079][..], ORDERS),
+        ] {
+            for &code in codes {
+                let Submission::NeedsAction(actual_code, _) =
+                    submission_result(Ok(json!({"code":code})))
+                else {
+                    panic!("expected terminal action for {code}");
+                };
+                assert_eq!(terminal_action_url(actual_code, page), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn default_bbr_in_either_message_field_takes_precedence_over_order_codes() {
+        for code in [
+            0, 100009, -101, -111, -352, 100044, 100003, 100048, 100079, 100034, 100016, 100017,
+            100039, 42,
+        ] {
+            for messages in [
+                json!({"msg":"defaultBBR","message":"其他信息"}),
+                json!({"msg":"库存不足","message":"响应包含 defaultBBR，请核对"}),
+                json!({"message":"defaultBBR"}),
+                json!({"msg":null,"message":"defaultBBR"}),
+            ] {
+                for code_field in ["code", "errno"] {
+                    let mut response = messages.clone();
+                    response[code_field] = json!(code);
+                    assert!(requires_review(&response), "{response}");
+                    assert_eq!(
+                        submission_result(Ok(response.clone())),
+                        Submission::Unknown,
+                        "{response}"
+                    );
+                }
+            }
+        }
+
+        let response = json!({
+            "code": 0, "success": true, "msg": "ok", "message": "defaultBBR",
+            "data": {"order_id": 42}
+        });
+        assert_eq!(created_order(&response), None);
+        assert_eq!(submission_result(Ok(response)), Submission::Unknown);
     }
 
     #[test]

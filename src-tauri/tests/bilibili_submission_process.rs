@@ -109,7 +109,7 @@ impl Fixture {
         self.requests += 1;
         assert!(SubmissionGuard::pending(&self.marker()).unwrap());
         assert!(
-            SubmissionGuard::acknowledge(&self.marker()).is_err(),
+            SubmissionGuard::acknowledge(&self.marker(), "stale").is_err(),
             "cannot acknowledge while POST is in flight"
         );
         socket
@@ -188,26 +188,39 @@ fn submission_worker() {
     let marker = directory.join("bilibili-submission.pending");
     fs::write(directory.join(format!("ready-{name}")), []).unwrap();
     wait_for(|| Path::new(&directory).join(&gate).exists().then_some(()));
-    let result = match SubmissionGuard::start(&marker, || {
-        assert!(SubmissionGuard::pending(&marker).unwrap());
-        mock_post(address, timeout)
-    }) {
-        Err(error) => error,
-        Ok((guard, Ok(response))) if response == CREATED => {
-            guard.confirmed().unwrap();
-            "created".into()
-        }
-        Ok((_guard, Ok(_))) => "unknown".into(),
-        Ok((_guard, Err(error)))
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            "timeout".into()
-        }
-        Ok((_guard, Err(error))) => panic!("unexpected worker I/O error: {error}"),
-    };
+    let result = SubmissionGuard::reserve(&marker)
+        .and_then(|mut guard| {
+            if directory.join(format!("pause-{name}")).exists() {
+                fs::write(directory.join(format!("preparing-{name}")), []).unwrap();
+                wait_for(|| {
+                    directory
+                        .join(format!("resume-{name}"))
+                        .exists()
+                        .then_some(())
+                });
+            }
+            let response = guard.start(|| {
+                assert!(SubmissionGuard::pending(&marker).unwrap());
+                mock_post(address, timeout)
+            })?;
+            match response {
+                Ok(response) if response == CREATED => {
+                    guard.confirmed()?;
+                    Ok("created".to_owned())
+                }
+                Ok(_) => Ok("unknown".into()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    Ok("timeout".into())
+                }
+                Err(error) => panic!("unexpected worker I/O error: {error}"),
+            }
+        })
+        .unwrap_or_else(|error| error);
     let result_path = directory.join(format!("result-{name}"));
     let temporary = directory.join(format!("writing-{name}"));
     fs::write(&temporary, result).unwrap();
@@ -218,6 +231,7 @@ fn submission_worker() {
 fn filesystem_failure_sends_no_post() {
     let fixture = Fixture::new();
     fs::create_dir(fixture.marker()).unwrap();
+    assert!(SubmissionGuard::status(&fixture.marker()).is_err());
     let mut worker = fixture.spawn("failure", "start", 1000);
     fixture.start("start", &["failure"]);
     assert!(worker.wait().success());
@@ -292,4 +306,142 @@ fn unrecognized_response_blocks_the_other_process() {
     assert!(second.wait().success());
     assert_eq!(fixture.result("next").as_deref(), Some(CHECK_ORDER));
     fixture.assert_requests(1);
+}
+
+#[test]
+fn late_preparation_cannot_submit_after_the_first_order_succeeds() {
+    let mut fixture = Fixture::new();
+    for name in ["first", "late"] {
+        fs::write(fixture.directory.join(format!("pause-{name}")), []).unwrap();
+    }
+    let mut first = fixture.spawn("first", "start-first", 9000);
+    fixture.start("start-first", &["first"]);
+    wait_for(|| {
+        fixture
+            .directory
+            .join("preparing-first")
+            .exists()
+            .then_some(())
+    });
+    assert!(!SubmissionGuard::pending(&fixture.marker()).unwrap());
+
+    let mut late = fixture.spawn("late", "start-late", 9000);
+    fixture.start("start-late", &["late"]);
+    wait_for(|| {
+        (fixture.result("late").is_some() || fixture.directory.join("preparing-late").exists())
+            .then_some(())
+    });
+
+    fs::write(fixture.directory.join("resume-first"), []).unwrap();
+    let mut socket = fixture.accept();
+    socket.write_all(CREATED.as_bytes()).unwrap();
+    drop(socket);
+    assert!(first.wait().success());
+    assert_eq!(fixture.result("first").as_deref(), Some("created"));
+    fs::write(fixture.directory.join("resume-late"), []).unwrap();
+    assert!(late.wait().success());
+    assert!(fixture.result("late").unwrap().contains("已有一笔提交在途"));
+    fixture.assert_requests(1);
+}
+
+#[test]
+fn old_dialog_cannot_acknowledge_the_next_timed_out_submission() {
+    let mut fixture = Fixture::new();
+    let path = fixture.marker();
+    let mut first = fixture.spawn("first", "start-first", 9000);
+    fixture.start("start-first", &["first"]);
+    drop(fixture.accept()); // No success response: retain the first marker.
+    assert!(first.wait().success());
+    let old_dialog = SubmissionGuard::pending_id(&path).unwrap().unwrap();
+    let other_dialog = SubmissionGuard::pending_id(&path).unwrap().unwrap();
+    assert_eq!(old_dialog, other_dialog);
+    SubmissionGuard::acknowledge(&path, &other_dialog).unwrap();
+
+    let mut second = fixture.spawn("second", "start-second", 700);
+    fixture.start("start-second", &["second"]);
+    let _socket = fixture.accept();
+    assert!(second.wait().success());
+    assert_eq!(fixture.result("second").as_deref(), Some("timeout"));
+    let current = SubmissionGuard::pending_id(&path).unwrap().unwrap();
+    assert_ne!(old_dialog, current);
+    assert!(SubmissionGuard::acknowledge(&path, &old_dialog).is_err());
+    assert_eq!(
+        SubmissionGuard::pending_id(&path).unwrap().as_ref(),
+        Some(&current)
+    );
+    let mut next = fixture.spawn("next", "retry", 700);
+    fixture.start("retry", &["next"]);
+    assert!(next.wait().success());
+    assert_eq!(fixture.result("next").as_deref(), Some(CHECK_ORDER));
+    fixture.assert_requests(2);
+    SubmissionGuard::acknowledge(&path, &current).unwrap();
+    assert!(!SubmissionGuard::pending(&path).unwrap());
+}
+
+#[test]
+fn shared_order_status_follows_another_process_without_clearing_protection() {
+    let mut fixture = Fixture::new();
+    let path = fixture.marker();
+    assert_eq!(SubmissionGuard::status(&path).unwrap(), "clear");
+    assert!(!path.exists());
+
+    fs::write(fixture.directory.join("pause-first"), []).unwrap();
+    let mut first = fixture.spawn("first", "start-first", 9000);
+    fixture.start("start-first", &["first"]);
+    wait_for(|| {
+        fixture
+            .directory
+            .join("preparing-first")
+            .exists()
+            .then_some(())
+    });
+    assert!(!SubmissionGuard::pending(&path).unwrap());
+    assert_eq!(SubmissionGuard::status(&path).unwrap(), "busy");
+    assert!(SubmissionGuard::reserve(&path).is_err());
+
+    fs::write(fixture.directory.join("resume-first"), []).unwrap();
+    let mut socket = fixture.accept();
+    assert_eq!(SubmissionGuard::status(&path).unwrap(), "busy");
+    socket.write_all(CREATED.as_bytes()).unwrap();
+    drop(socket);
+    assert!(first.wait().success());
+    assert_eq!(fixture.result("first").as_deref(), Some("created"));
+    assert_eq!(SubmissionGuard::status(&path).unwrap(), "clear");
+
+    let mut second = fixture.spawn("second", "start-second", 700);
+    fixture.start("start-second", &["second"]);
+    let _socket = fixture.accept();
+    assert_eq!(SubmissionGuard::status(&path).unwrap(), "busy");
+    assert!(second.wait().success());
+    assert_eq!(fixture.result("second").as_deref(), Some("timeout"));
+    assert_eq!(SubmissionGuard::status(&path).unwrap(), "review");
+    assert_eq!(
+        SubmissionGuard::reserve(&path).err().as_deref(),
+        Some(CHECK_ORDER)
+    );
+    let id = SubmissionGuard::pending_id(&path).unwrap().unwrap();
+    assert!(SubmissionGuard::acknowledge(&path, "stale").is_err());
+    assert_eq!(SubmissionGuard::status(&path).unwrap(), "review");
+    fixture.assert_requests(2);
+    SubmissionGuard::acknowledge(&path, &id).unwrap();
+    assert_eq!(SubmissionGuard::status(&path).unwrap(), "clear");
+}
+
+#[test]
+fn old_one_byte_marker_requires_matching_confirmation() {
+    let fixture = Fixture::new();
+    let path = fixture.marker();
+    fs::write(&path, [0]).unwrap();
+    assert_eq!(
+        SubmissionGuard::reserve(&path).err().as_deref(),
+        Some(CHECK_ORDER)
+    );
+    let current = SubmissionGuard::pending_id(&path).unwrap().unwrap();
+    assert!(SubmissionGuard::acknowledge(&path, "stale").is_err());
+    assert_eq!(
+        SubmissionGuard::pending_id(&path).unwrap().as_ref(),
+        Some(&current)
+    );
+    SubmissionGuard::acknowledge(&path, &current).unwrap();
+    assert!(!SubmissionGuard::pending(&path).unwrap());
 }

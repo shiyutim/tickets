@@ -29,6 +29,8 @@ fn main() {
             bilibili::bili_screens,
             tasks::start_ticket_task,
             tasks::bilibili_order_pending,
+            tasks::bilibili_order_status,
+            tasks::bilibili_pending_order_id,
             tasks::acknowledge_bilibili_order,
             notifications::test_wechat_notification,
             notifications::get_wechat_status,

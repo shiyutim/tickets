@@ -416,7 +416,18 @@ pub fn bilibili_order_pending(app: AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
+pub fn bilibili_order_status(app: AppHandle) -> Result<&'static str, String> {
+    SubmissionGuard::status(&bilibili_guard_path(&app)?)
+}
+
+#[tauri::command]
+pub fn bilibili_pending_order_id(app: AppHandle) -> Result<Option<String>, String> {
+    SubmissionGuard::pending_id(&bilibili_guard_path(&app)?)
+}
+
+#[tauri::command]
 pub fn acknowledge_bilibili_order(
+    expected_id: String,
     app: AppHandle,
     state: State<'_, TaskManager>,
 ) -> Result<(), String> {
@@ -428,7 +439,7 @@ pub fn acknowledge_bilibili_order(
     }) {
         return Err("请等待会员购任务停止后再确认".into());
     }
-    SubmissionGuard::acknowledge(&bilibili_guard_path(&app)?)
+    SubmissionGuard::acknowledge(&bilibili_guard_path(&app)?, &expected_id)
 }
 
 #[tauri::command]
@@ -439,12 +450,11 @@ pub fn start_ticket_task(
 ) -> Result<TaskSnapshot, String> {
     pin_subscription_proxy(&mut request.config)?;
     validate(&request)?;
-    if request.platform == "bilibili"
-        && request.mode != "monitor"
-        && bilibili_order_pending(app.clone())?
-    {
-        return Err(CHECK_ORDER.into());
-    }
+    let submission_guard = if request.platform == "bilibili" && request.mode != "monitor" {
+        Some(SubmissionGuard::reserve(&bilibili_guard_path(&app)?)?)
+    } else {
+        None
+    };
     if request.mode == "monitor" {
         let config: crate::notifications::WechatConfig = serde_json::from_value(
             request
@@ -477,9 +487,9 @@ pub fn start_ticket_task(
                 return monitor::run(&context).await;
             }
             context.report("running", "开始执行购票任务", 0, None);
-            match context.request.platform.as_str() {
-                "dm" => dm::run(&context).await,
-                _ => bilibili::run(&context).await,
+            match submission_guard {
+                Some(guard) => bilibili::run(&context, guard).await,
+                None => dm::run(&context).await,
             }
         };
         let outcome =
