@@ -1,5 +1,7 @@
 use crate::{
-    bilibili, clock, dm, monitor,
+    bilibili,
+    bilibili_guard::{SubmissionGuard, CHECK_ORDER},
+    clock, dm, monitor,
     notifications::{self, WechatConfig},
 };
 use serde::{Deserialize, Serialize};
@@ -400,6 +402,46 @@ where
     publish(&outcome, Some(status));
 }
 
+pub(crate) fn bilibili_guard_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app
+        .path_resolver()
+        .app_data_dir()
+        .ok_or("无法找到应用数据目录")?
+        .join("bilibili-submission.pending"))
+}
+
+#[tauri::command]
+pub fn bilibili_order_pending(app: AppHandle) -> Result<bool, String> {
+    SubmissionGuard::pending(&bilibili_guard_path(&app)?)
+}
+
+#[tauri::command]
+pub fn bilibili_order_status(app: AppHandle) -> Result<&'static str, String> {
+    SubmissionGuard::status(&bilibili_guard_path(&app)?)
+}
+
+#[tauri::command]
+pub fn bilibili_pending_order_id(app: AppHandle) -> Result<Option<String>, String> {
+    SubmissionGuard::pending_id(&bilibili_guard_path(&app)?)
+}
+
+#[tauri::command]
+pub fn acknowledge_bilibili_order(
+    expected_id: String,
+    app: AppHandle,
+    state: State<'_, TaskManager>,
+) -> Result<(), String> {
+    let tasks = state.tasks.lock().map_err(|_| "任务状态不可用")?;
+    if tasks.values().any(|entry| {
+        entry.snapshot.platform == "bilibili"
+            && entry.snapshot.mode != "monitor"
+            && entry.snapshot.active()
+    }) {
+        return Err("请等待会员购任务停止后再确认".into());
+    }
+    SubmissionGuard::acknowledge(&bilibili_guard_path(&app)?, &expected_id)
+}
+
 #[tauri::command]
 pub fn start_ticket_task(
     app: AppHandle,
@@ -408,6 +450,11 @@ pub fn start_ticket_task(
 ) -> Result<TaskSnapshot, String> {
     pin_subscription_proxy(&mut request.config)?;
     validate(&request)?;
+    let submission_guard = if request.platform == "bilibili" && request.mode != "monitor" {
+        Some(SubmissionGuard::reserve(&bilibili_guard_path(&app)?)?)
+    } else {
+        None
+    };
     if request.mode == "monitor" {
         let config: crate::notifications::WechatConfig = serde_json::from_value(
             request
@@ -440,9 +487,9 @@ pub fn start_ticket_task(
                 return monitor::run(&context).await;
             }
             context.report("running", "开始执行购票任务", 0, None);
-            match context.request.platform.as_str() {
-                "dm" => dm::run(&context).await,
-                _ => bilibili::run(&context).await,
+            match submission_guard {
+                Some(guard) => bilibili::run(&context, guard).await,
+                None => dm::run(&context).await,
             }
         };
         let outcome =
@@ -454,6 +501,10 @@ pub fn start_ticket_task(
                             message: "余票监控已停止".into(),
                             order_url: None,
                         }
+                    } else if context.request.platform == "bilibili"
+                        && bilibili_order_pending(context.app.clone()).unwrap_or(true)
+                    {
+                        Outcome::action(CHECK_ORDER, order_list_url("bilibili").into())
                     } else {
                         let known_order = context.manager.tasks.lock().ok().and_then(|tasks| {
                             tasks
