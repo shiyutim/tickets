@@ -3,7 +3,7 @@ import { reactive, ref, watch } from "vue";
 import { runtime, readLocal, saveLocal, errorText } from "../services/runtime";
 import { monitorOptions, restoreMonitorForm } from "../services/monitoring";
 import UiIcon from "./common/UiIcon.vue";
-const props = defineProps({ platform: String, locked: Boolean, ready: Boolean });
+const props = defineProps({ platform: String, locked: Boolean, ready: Boolean, selection: String });
 const emit = defineEmits(["start"]);
 const key = `tickets.monitor.${props.platform}`;
 const form = reactive(restoreMonitorForm(readLocal(key, {}), runtime.clock));
@@ -18,7 +18,8 @@ function start() {
 </script>
 <template>
     <section class="panel purchase-panel">
-        <div class="section-heading"><span class="section-icon"><UiIcon name="search" /></span><div><h2>余票监控</h2><p>首次发现所选票档可购时提醒并结束监控</p></div></div>
+        <div class="section-heading"><span class="section-icon"><UiIcon name="search" /></span><div><h2>余票监控</h2><p>仅监控选中的一个票档，首次有票即提醒并结束</p></div></div>
+        <p v-if="selection" class="field-hint">监控票档：<strong>{{ selection }}</strong></p>
         <div class="three-fields">
             <div class="field"><label class="field-label" :for="`${platform}-monitor-interval`">查询间隔 / 秒</label><input :id="`${platform}-monitor-interval`" class="text-input" type="number" min="5" max="3600" step="1" v-model.number="form.intervalSeconds" :disabled="locked" /></div>
             <div class="field"><label class="field-label" :for="`${platform}-monitor-checks`">最多查询 / 次</label><input :id="`${platform}-monitor-checks`" class="text-input" type="number" min="0" max="100000" v-model.number="form.maxChecks" :disabled="locked" /><small class="field-hint">0 表示持续查询，直到有票或手动停止。</small></div>

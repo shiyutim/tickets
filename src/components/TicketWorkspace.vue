@@ -10,7 +10,7 @@ import { runtime, desktop, readLocal, saveLocal, call, record, currentTask, isAc
 import { damaiCredentials } from "../services/credentials";
 import { cleanAccountDraft, resolveAccount } from "../services/accounts";
 import { proxyAccount, proxyProblem } from "../services/proxies";
-import { normalizeWechat } from "../services/monitoring";
+import { normalizeWechat, selectedMonitorRequest } from "../services/monitoring";
 
 const props = defineProps({ platform: { type: String, required: true }, monitoring: Boolean });
 const emit = defineEmits(["created", "busy"]);
@@ -286,13 +286,10 @@ async function startMonitor(options) {
     if (loadedAccount !== JSON.stringify(account())) { error.value = "账号或代理设置已变化，请重新加载商品"; return; }
     starting.value = true;
     try {
-        const { endAt, wechat, ...timing } = options;
-        const created = await startTask({
-            id: `${props.platform}-${crypto.randomUUID()}`, mode: "monitor", platform: props.platform,
-            title: `${project.value.name} · ${screen.value.name} · ${ticket.value.name}`,
-            ...timing,
-            config: { account: account(), projectId: String(project.value.id), screenId: String(screen.value.id), skuId: String(ticket.value.id), date: form.date, endAt, wechat },
-        });
+        const created = await startTask(selectedMonitorRequest({
+            platform: props.platform, project: project.value, screen: screen.value, ticket: ticket.value,
+            account: account(), date: form.date, options,
+        }));
         Message.success("监控已添加，可以继续添加其他活动或票档");
         emit("created", created);
     } catch (value) { fail(value, "监控启动失败"); }
@@ -411,7 +408,7 @@ async function start() {
                         <p v-if="!project.screens.length" class="field-hint">{{ project.dates.length ? '请选择活动日期以加载场次' : '暂无可选场次，请稍后重新加载' }}</p>
                         <template v-if="screen"><div class="field-label space-top">票档 <span v-if="ticketLoading" class="muted-text">加载中…</span></div><div class="option-grid ticket-options"><button v-for="item in screen.tickets" :key="item.id" :aria-pressed="ticketId === item.id" class="option-card" :class="{ chosen: ticketId === item.id, unavailable: screen.disabled || item.disabled }" :disabled="locked || ticketLoading || (!monitoring && (screen.disabled || item.disabled))" :title="screen.disabledReason || item.disabledReason" @click="selectTicket(item)"><span>{{ item.name }}</span><strong>¥ {{ money(item.price) }}</strong><small v-if="item.status">{{ item.status }}</small><UiIcon v-if="ticketId === item.id" name="check" /></button></div><p v-if="!ticketLoading && !screen.tickets.length" class="field-hint">暂无票档，可以重新选择场次刷新。</p><p v-if="screen.deliveryFee" class="field-hint">以上价格已包含配送费 ¥{{ money(screen.deliveryFee) }} / 张。</p><p v-if="screen.requiresSeat" class="inline-error">该场次需要选座，请前往官方页面购票。</p></template>
                     </section>
-                    <MonitorControls v-if="monitoring" v-show="!isBili || ticket" :platform="platform" :locked="locked" :ready="!!ticket && !ticketLoading" @start="startMonitor" />
+                    <MonitorControls v-if="monitoring" v-show="!isBili || ticket" :platform="platform" :locked="locked" :ready="!!ticket && !ticketLoading" :selection="ticket ? `${screen.name} · ${ticket.name}` : ''" @start="startMonitor" />
                     <section v-else v-show="!isBili || ticket" class="panel purchase-panel"><div class="section-heading"><span class="section-icon"><UiIcon name="user" /></span><div><h2>确认购票信息</h2><p v-if="!isBili">准备好，就出发</p></div><span class="tiny-label">03</span></div>
                         <div class="purchase-row"><label class="field-label" :for="`${platform}-count`">购买张数</label><div class="quantity-control"><button aria-label="减少张数" :disabled="locked || form.count <= 1" @click="form.count--">−</button><input :id="`${platform}-count`" type="number" min="1" :max="maxCount" v-model.number="form.count" :disabled="locked" /><button aria-label="增加张数" :disabled="locked || form.count >= maxCount" @click="form.count++">＋</button></div><small class="muted-text">最多 {{ maxCount }} 张</small></div>
                         <div class="label-row"><span class="field-label">观演人 <span class="muted-text">已选 {{ form.buyers.length }} / {{ form.count }} 位</span></span><button class="text-button" :disabled="buyerLoading || locked" @click="loadBuyers()"><UiIcon name="refresh" :class="{ spinning: buyerLoading }" />{{ buyerLoading ? '加载中' : '刷新' }}</button></div>

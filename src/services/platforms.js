@@ -1,20 +1,40 @@
 export const platforms = {
-    dm: { name: "大麦", subtitle: "演唱会 · 音乐节 · 现场演出", mark: "麦", color: "#087f6d", home: "https://m.damai.cn", orders: "https://orders.damai.cn/orderList" },
-    bilibili: { name: "Bilibili", subtitle: "会员购 · 漫展 · 演出活动", mark: "哔", color: "#db638b", home: "https://show.bilibili.com", orders: "https://show.bilibili.com/platform/orderList.html" },
+    dm: { name: "大麦", subtitle: "演唱会 · 音乐节 · 现场演出", mark: "麦", color: "#087f6d", home: "https://m.damai.cn", orders: "https://orders.damai.cn/orderList", canPurchase: true, domains: ["damai.cn"] },
+    bilibili: { name: "Bilibili", subtitle: "会员购 · 漫展 · 演出活动", mark: "哔", color: "#db638b", home: "https://show.bilibili.com", orders: "https://show.bilibili.com/platform/orderList.html", canPurchase: true, domains: ["bilibili.com"] },
+    maoyan: { name: "猫眼", subtitle: "演出 · 余票监控", mark: "猫", color: "#dc494d", home: "https://show.maoyan.com/qqw", canPurchase: false, domains: ["maoyan.com"] },
+    fenwandao: { name: "纷玩岛", subtitle: "现场演出 · 余票监控", mark: "纷", color: "#8457cf", home: "https://m.livelab.com.cn", canPurchase: false, domains: ["livelab.com.cn"] },
+    piaoxingqiu: { name: "票星球", subtitle: "演出赛事 · 余票监控", mark: "星", color: "#3275ce", home: "https://m.piaoxingqiu.com", canPurchase: false, domains: ["piaoxingqiu.com"] },
 };
+
+function validProjectId(value, platform) {
+    const text = String(value ?? "");
+    if (!Object.hasOwn(platforms, platform)) return false;
+    if (["fenwandao", "piaoxingqiu"].includes(platform)) return text !== "0" && /^[a-zA-Z0-9_-]{1,128}$/.test(text);
+    return /^[1-9]\d*$/.test(text);
+}
 
 export function projectId(input, platform) {
     const text = String(input || "").trim();
-    if (/^[1-9]\d*$/.test(text)) return text;
+    if (validProjectId(text, platform)) return text;
     try {
         const url = new URL(text);
-        const domain = platform === "dm" ? "damai.cn" : "bilibili.com";
-        if (url.protocol !== "https:" || !(url.hostname === domain || url.hostname.endsWith(`.${domain}`))) return "";
-        const keys = platform === "dm" ? ["itemId"] : ["id", "project_id", "projectId", "itemsId"];
-        for (const key of keys) {
-            const value = url.searchParams.get(key);
-            if (/^[1-9]\d*$/.test(value || "")) return value;
+        if (url.protocol !== "https:" || url.username || url.password || !platforms[platform]?.domains.some(domain => url.hostname === domain || url.hostname.endsWith(`.${domain}`))) return "";
+        const keys = {
+            dm: ["itemId", "id"], bilibili: ["id", "project_id", "projectId", "itemsId"],
+            maoyan: ["performanceId", "projectId", "id"], fenwandao: ["projectId", "project_id", "id"], piaoxingqiu: ["showId", "show_id", "id"],
+        }[platform];
+        const fragment = url.hash.slice(1);
+        const hashQuery = new URLSearchParams(fragment.includes("?") ? fragment.split("?").slice(1).join("?") : "");
+        for (const query of [url.searchParams, hashQuery]) {
+            for (const key of keys) {
+                const value = query.get(key);
+                if (value && validProjectId(value, platform)) return value;
+            }
         }
+        const path = `${url.pathname}/${fragment.split("?")[0]}`;
+        const pattern = { maoyan: /(?:^|\/)detail\/([1-9]\d*)(?:\/|$)/, fenwandao: /(?:^|\/)(?:performanceDetail|project)\/([a-zA-Z0-9_-]+)(?:\/|$)/, piaoxingqiu: /(?:^|\/)(?:show|content)\/([a-zA-Z0-9_-]+)(?:\/|$)/ }[platform];
+        const value = pattern && path.match(pattern)?.[1];
+        if (value && validProjectId(value, platform)) return value;
     } catch { /* 输入完成后统一校验 */ }
     return "";
 }

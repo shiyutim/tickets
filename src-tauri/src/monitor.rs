@@ -3,6 +3,7 @@ use crate::{
     http::{self, first, string, Account},
     notifications::WechatConfig,
     tasks::{Outcome, TaskContext},
+    ticket_platforms::{self, StockState as Availability},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -11,7 +12,7 @@ use std::{future::Future, time::Duration};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
-    account: Account,
+    account: Value,
     project_id: String,
     screen_id: String,
     sku_id: String,
@@ -25,39 +26,42 @@ pub struct Config {
 
 pub fn validate(value: &Value, platform: &str) -> Result<(), String> {
     let config: Config = serde_json::from_value(value.clone()).map_err(|_| "余票监控配置不完整")?;
-    if !matches!(platform, "dm" | "bilibili") {
+    if !matches!(platform, "dm" | "bilibili") && !ticket_platforms::supported(platform) {
         return Err("不支持的监控平台".into());
     }
     for id in [&config.project_id, &config.screen_id, &config.sku_id] {
-        if !id
-            .parse::<u64>()
-            .is_ok_and(|id| id > 0 && id <= 9_007_199_254_740_991)
-        {
+        let valid = if ticket_platforms::supported(platform) {
+            ticket_platforms::valid_id(id)
+        } else {
+            id.parse::<u64>()
+                .is_ok_and(|id| id > 0 && id <= 9_007_199_254_740_991)
+        };
+        if !valid {
             return Err("请选择有效的活动、场次和票档".into());
         }
     }
     if config.end_at < 0 || config.date.len() > 32 {
         return Err("监控结束时间或活动日期无效".into());
     }
+    config.wechat.validate()?;
+    if ticket_platforms::supported(platform) {
+        ticket_platforms::client(platform, &config.account)?;
+        return Ok(());
+    }
+    let account: Account =
+        serde_json::from_value(config.account).map_err(|_| "监控账号配置不完整")?;
     http::client(
-        &config.account,
+        &account,
         if platform == "dm" {
             "https://m.damai.cn"
         } else {
             "https://show.bilibili.com"
         },
     )?;
-    if platform == "dm" && http::cookie_value(&config.account.cookie, "_m_h5_tk").is_empty() {
+    if platform == "dm" && http::cookie_value(&account.cookie, "_m_h5_tk").is_empty() {
         return Err("大麦 Cookie 缺少 _m_h5_tk，请重新获取".into());
     }
-    config.wechat.validate()
-}
-
-#[derive(Debug, PartialEq)]
-enum Availability {
-    Available,
-    Unavailable,
-    Unknown,
+    Ok(())
 }
 
 fn boolean(value: &Value) -> Option<bool> {
@@ -215,13 +219,21 @@ fn damai_availability(raw: &Value, sku_id: &str) -> Result<Availability, String>
 }
 
 async fn query(config: &Config, platform: &str, offset_ms: i64) -> Result<Availability, String> {
-    if platform == "dm" {
-        let raw = dm::dm_tickets(
-            config.account.clone(),
-            config.project_id.clone(),
-            config.screen_id.clone(),
+    if ticket_platforms::supported(platform) {
+        return ticket_platforms::availability(
+            platform,
+            &config.account,
+            &config.project_id,
+            &config.screen_id,
+            &config.sku_id,
         )
-        .await?;
+        .await;
+    }
+    let account: Account =
+        serde_json::from_value(config.account.clone()).map_err(|_| "监控账号配置不完整")?;
+    if platform == "dm" {
+        let raw =
+            dm::dm_tickets(account, config.project_id.clone(), config.screen_id.clone()).await?;
         damai_availability(&raw, &config.sku_id)
     } else {
         let id = config
@@ -229,9 +241,9 @@ async fn query(config: &Config, platform: &str, offset_ms: i64) -> Result<Availa
             .parse::<i64>()
             .map_err(|_| "项目编号无效")?;
         let raw = if config.date.is_empty() {
-            bilibili::bili_project(config.account.clone(), id).await?
+            bilibili::bili_project(account, id).await?
         } else {
-            bilibili::bili_screens(config.account.clone(), id, config.date.clone()).await?
+            bilibili::bili_screens(account, id, config.date.clone()).await?
         };
         bili_availability(
             &raw,
@@ -278,7 +290,7 @@ where
                 if errors >= 5 {
                     report(attempt, "连续 5 次查询失败，监控停止");
                     return Err(
-                        "连续 5 次查询失败，监控已停止；请检查网络、Cookie 和官方页面是否需要验证"
+                        "连续 5 次查询失败，监控已停止；请检查网络、Cookie / Token 和官方页面是否需要验证"
                             .into(),
                     );
                 }
@@ -302,10 +314,13 @@ where
 }
 
 pub fn project_url(platform: &str, project_id: &str) -> String {
-    if platform == "dm" {
-        format!("https://m.damai.cn/damai/detail/item.html?itemId={project_id}")
-    } else {
-        format!("https://show.bilibili.com/platform/detail.html?id={project_id}")
+    match platform {
+        "dm" => format!("https://m.damai.cn/damai/detail/item.html?itemId={project_id}"),
+        "bilibili" => format!("https://show.bilibili.com/platform/detail.html?id={project_id}"),
+        "maoyan" => format!("https://show.maoyan.com/qqw/#/detail/{project_id}"),
+        "fenwandao" => "https://m.livelab.com.cn/".into(),
+        "piaoxingqiu" => format!("https://m.piaoxingqiu.com/content/{project_id}"),
+        _ => String::new(),
     }
 }
 
@@ -355,6 +370,30 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn new_platform_monitors_validate_the_selected_tier_credentials_and_notifications() {
+        let mut config = json!({
+            "account":{"cookie":"", "token":"user-token"},
+            "projectId":"event-1", "screenId":"session-2", "skuId":"tier-3",
+            "wechat":{"enabled":true,"accountId":"bot-id","target":"owner@im.wechat"},
+        });
+        for platform in ["maoyan", "fenwandao", "piaoxingqiu"] {
+            assert!(validate(&config, platform).is_ok());
+        }
+        config["wechat"]["target"] = json!("");
+        assert!(validate(&config, "piaoxingqiu").is_err());
+        config["wechat"]["enabled"] = json!(false);
+        config["account"]["token"] = json!("");
+        assert!(validate(&config, "maoyan").is_err());
+        assert!(validate(&config, "fenwandao").is_err());
+        assert!(validate(&config, "piaoxingqiu").is_ok());
+        config["skuId"] = json!("");
+        assert!(validate(&config, "piaoxingqiu").is_err());
+        config["skuId"] = json!("tier-3");
+        config["screenId"] = json!("../other");
+        assert!(validate(&config, "piaoxingqiu").is_err());
+    }
 
     #[test]
     fn bili_requires_positive_evidence_and_honors_unavailable_states() {

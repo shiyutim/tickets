@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use tauri::Manager;
-use tickets::{bilibili, clock, dm, notifications, subscriptions, tasks, utils, version};
+use tickets::{
+    bilibili, clock, dm, notifications, subscriptions, tasks, ticket_platforms, utils, version,
+};
 
 fn main() {
     tauri::Builder::default()
@@ -27,6 +29,7 @@ fn main() {
             bilibili::bili_buyers,
             bilibili::bili_addresses,
             bilibili::bili_screens,
+            ticket_platforms::monitor_project,
             tasks::start_ticket_task,
             tasks::bilibili_order_pending,
             tasks::bilibili_order_status,

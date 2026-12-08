@@ -242,7 +242,7 @@ input[type="checkbox"]:disabled { cursor: not-allowed; }
 .task-status-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 15px; }
 .task-status-actions:empty { display: none; }
 .page-footer { display: flex; justify-content: space-between; gap: 16px; font-size: 9px; letter-spacing: .3px; color: var(--muted); padding-top: 31px; }
-.segmented-control { display: inline-flex; padding: 4px; border: 1px solid var(--border); background: var(--surface-subtle); border-radius: 8px; gap: 3px; margin-bottom: 24px; }
+.segmented-control { display: inline-flex; flex-wrap: wrap; max-width: 100%; padding: 4px; border: 1px solid var(--border); background: var(--surface-subtle); border-radius: 8px; gap: 3px; margin-bottom: 24px; }
 .segmented-control button { border: 0; border-radius: 5px; padding: 8px 17px; background: transparent; color: var(--muted); font-size: 11px; }
 .segmented-control button.selected { background: var(--surface); color: var(--accent); box-shadow: 0 2px 5px var(--shadow); }
 .task-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin-bottom: 24px; }

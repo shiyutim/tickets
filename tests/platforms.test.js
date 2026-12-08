@@ -11,6 +11,21 @@ test("project links only accept the selected platform and exact query keys", () 
     assert.equal(projectId(" 123456 ", "dm"), "123456");
 });
 
+test("platform IDs accept official hash and content links, reject cross-platform and credential links", () => {
+    assert.equal(projectId("https://show.maoyan.com/qqw#/detail/123?isNewPage=true", "maoyan"), "123");
+    assert.equal(projectId("https://m.livelab.com.cn/#/page?projectId=123", "fenwandao"), "123");
+    assert.equal(projectId("https://m.piaoxingqiu.com/content/644fcb2aca916100017dcfef", "piaoxingqiu"), "644fcb2aca916100017dcfef");
+    assert.equal(projectId("https://m.piaoxingqiu.com.example.org/content/abc", "piaoxingqiu"), "");
+    assert.equal(projectId("https://user:password@show.maoyan.com/qqw#/detail/123", "maoyan"), "");
+    assert.equal(projectId("https://m.damai.cn/detail.htm?id=123", "maoyan"), "");
+    assert.equal(projectId("session_123-A", "fenwandao"), "session_123-A");
+    assert.equal(projectId("abc", "maoyan"), "");
+    assert.equal(projectId("123", "unknown"), "");
+    assert.equal(projectId("123", "__proto__"), "");
+    assert.equal(projectId("0", "fenwandao"), "");
+    assert.equal(projectId("0", "piaoxingqiu"), "");
+});
+
 test("sale times use Beijing timezone, independent of the system timezone", () => {
     const utc = Date.UTC(2026, 8, 5, 4, 30, 0);
     assert.equal(timestamp("2026-09-05 12:30:00"), utc);

@@ -11,4 +11,5 @@ pub mod tasks;
 
 pub mod monitor;
 pub mod notifications;
+pub mod ticket_platforms;
 pub mod wechat_api;

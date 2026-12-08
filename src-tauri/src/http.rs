@@ -19,27 +19,39 @@ pub struct Account {
     pub subscription_node_id: String,
 }
 
+enum ClientKind {
+    Account,
+    Order,
+    Monitor,
+}
+
 pub fn client(account: &Account, origin: &str) -> Result<Client, String> {
-    account_client(account, origin, false)
+    account_client(account, origin, ClientKind::Account)
+}
+
+pub fn monitor_client(account: &Account, origin: &str) -> Result<Client, String> {
+    account_client(account, origin, ClientKind::Monitor)
 }
 
 pub fn order_client(account: &Account, origin: &str) -> Result<Client, String> {
-    account_client(account, origin, true)
+    account_client(account, origin, ClientKind::Order)
 }
 
-fn account_client(account: &Account, origin: &str, order: bool) -> Result<Client, String> {
-    if account.cookie.trim().is_empty() {
+fn account_client(account: &Account, origin: &str, kind: ClientKind) -> Result<Client, String> {
+    if account.cookie.trim().is_empty() && !matches!(kind, ClientKind::Monitor) {
         return Err("请先填写 Cookie".into());
     }
     let mut headers = header::HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        account
-            .cookie
-            .trim()
-            .parse()
-            .map_err(|_| "Cookie 包含无效字符或换行")?,
-    );
+    if !account.cookie.trim().is_empty() {
+        headers.insert(
+            header::COOKIE,
+            account
+                .cookie
+                .trim()
+                .parse()
+                .map_err(|_| "Cookie 包含无效字符或换行")?,
+        );
+    }
     headers.insert(
         header::ACCEPT,
         header::HeaderValue::from_static("application/json"),
@@ -56,10 +68,11 @@ fn account_client(account: &Account, origin: &str, order: bool) -> Result<Client
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15));
-    if order {
-        builder = builder
-            .redirect(reqwest::redirect::Policy::none())
-            .http1_only();
+    if matches!(kind, ClientKind::Order | ClientKind::Monitor) {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    if matches!(kind, ClientKind::Order) {
+        builder = builder.http1_only();
     }
     let proxy_address = if account.subscription_id.trim().is_empty() {
         account.proxy.trim().to_string()
@@ -190,6 +203,25 @@ mod tests {
         let client = order_client(&account, &origin).unwrap();
         let response = json(client.post(format!("{origin}/create"))).await;
         assert_eq!(response, Err("服务器返回 HTTP 307".into()));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn monitor_queries_return_redirects_without_forwarding_credentials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            socket.read(&mut request).await.unwrap();
+            socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let account = serde_json::from_value(serde_json::json!({"cookie":""})).unwrap();
+        let client = monitor_client(&account, &origin).unwrap();
+        assert_eq!(
+            json(client.get(format!("{origin}/tickets?token=mock"))).await,
+            Err("服务器返回 HTTP 302".into())
+        );
         server.await.unwrap();
     }
 

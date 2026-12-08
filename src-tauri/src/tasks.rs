@@ -362,10 +362,13 @@ where
     let result = match config {
         Ok(config) => match config.validate() {
             Ok(()) => {
-                let platform = if request.platform == "dm" {
-                    "大麦"
-                } else {
-                    "哔哩哔哩会员购"
+                let platform = match request.platform.as_str() {
+                    "dm" => "大麦",
+                    "bilibili" => "哔哩哔哩会员购",
+                    "maoyan" => "猫眼",
+                    "fenwandao" => "纷玩岛",
+                    "piaoxingqiu" => "票星球",
+                    other => other,
                 };
                 let url = outcome.order_url.clone().unwrap_or_else(|| {
                     if monitoring {
@@ -686,7 +689,13 @@ mod tests {
 
     #[tokio::test]
     async fn found_tickets_are_published_before_wechat_finishes_and_survive_notification_failure() {
-        for platform in ["dm", "bilibili"] {
+        for (platform, label) in [
+            ("dm", "大麦"),
+            ("bilibili", "哔哩哔哩会员购"),
+            ("maoyan", "猫眼"),
+            ("fenwandao", "纷玩岛"),
+            ("piaoxingqiu", "票星球"),
+        ] {
             for send_error in [None, Some("微信发送超时，送达状态未知")] {
                 let mut task = request(platform, "monitor-notice");
                 task.mode = "monitor".into();
@@ -731,6 +740,7 @@ mod tests {
                             assert_eq!(config.account_id, "bot-1");
                             assert_eq!(config.target, "owner@im.wechat");
                             assert!(text.contains("【Tickets 余票提醒】"));
+                            assert!(text.lines().any(|line| line == label));
                             assert!(text.contains("测试演出 · 周六场 · 看台票"));
                             assert!(text.contains(&expected_url));
                             assert!(!text.contains("订单已创建"));

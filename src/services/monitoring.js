@@ -37,3 +37,21 @@ export function monitorOptions(form, wechat, now = Date.now()) {
     // 提交任务时从后端获取当前绑定，页面缓存中的接收会话可能已经过期。
     return { startAt, endAt, intervalMs: form.intervalSeconds * 1000, maxAttempts: form.maxChecks, offsetMs: form.offsetMs, wechat: config };
 }
+
+export function selectedMonitorRequest({ platform, project, screen, ticket, account, date = "", options }, createId = () => crypto.randomUUID()) {
+    const selectedScreen = project?.screens?.find(item => String(item.id) === String(screen?.id));
+    const selectedTicket = selectedScreen?.tickets?.find(item => String(item.id) === String(ticket?.id));
+    if (!project?.id || !selectedScreen?.id || !selectedTicket?.id) {
+        throw new Error("请先选择要监控的场次和一个票档");
+    }
+    const { endAt, wechat, ...timing } = options;
+    return {
+        id: `${platform}-${createId()}`, mode: "monitor", platform,
+        title: `${project.name} · ${selectedScreen.name} · ${selectedTicket.name}`,
+        ...timing,
+        config: {
+            account: { ...account }, projectId: String(project.id), screenId: String(selectedScreen.id),
+            skuId: String(selectedTicket.id), date, endAt, wechat,
+        },
+    };
+}

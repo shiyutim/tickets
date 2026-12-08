@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { monitorOptions, normalizeWechat, restoreMonitorForm, wechatProblem } from "../src/services/monitoring.js";
+import { monitorOptions, normalizeWechat, restoreMonitorForm, wechatProblem, selectedMonitorRequest } from "../src/services/monitoring.js";
 
 const form = () => ({ intervalSeconds: 60, maxChecks: 0, offsetMs: 0, scheduled: false, hasEnd: false });
 
@@ -68,4 +68,36 @@ test("monitor timing can be submitted while the cached WeChat recipient awaits r
     const options = monitorOptions(form(), { enabled: true, accountId: "bot", target: "" });
     assert.equal(options.wechat.enabled, true);
     assert.equal(options.intervalMs, 60000);
+});
+
+test("monitor requests pin only the selected session and tier even when another tier has the same price", () => {
+    const selected = { id: "tier-b", name: "看台 B", price: 58000, status: "售罄" };
+    const screen = { id: "screen-b", name: "第二场", tickets: [{ id: "tier-a", name: "看台 A", price: 58000 }, selected] };
+    const project = { id: "project-a", name: "演出", screens: [{ id: "screen-a", name: "第一场", tickets: [] }, screen] };
+    for (const platform of ["dm", "bilibili", "maoyan", "fenwandao", "piaoxingqiu"]) {
+        const account = { cookie: "", token: "session-token" };
+        const request = selectedMonitorRequest({ platform, project, screen, ticket: selected, account, options: monitorOptions(form(), {}) }, () => "task");
+        assert.equal(request.mode, "monitor");
+        assert.equal(request.config.screenId, "screen-b");
+        assert.equal(request.config.skuId, "tier-b");
+        assert.equal(request.config.projectId, "project-a");
+        assert.equal(request.title, "演出 · 第二场 · 看台 B");
+        assert.equal(request.config.intervalMs, undefined);
+        assert.equal(request.intervalMs, 60000);
+        selected.id = "changed";
+        account.token = "new-token";
+        assert.equal(request.config.skuId, "tier-b");
+        assert.equal(request.config.account.token, "session-token");
+        selected.id = "tier-b";
+    }
+});
+
+test("a missing or stale tier selection cannot start monitoring another session", () => {
+    const ticket = { id: "1" };
+    const screen = { id: "2", tickets: [ticket] };
+    const selection = { platform: "maoyan", project: { id: "3", screens: [screen] }, screen, ticket, account: {}, options: monitorOptions(form(), {}) };
+    for (const change of [{ ticket: null }, { ticket: { id: "unknown" } }, { screen: { id: "other", tickets: [ticket] } }, { project: null },
+        { project: { id: "3", screens: [{ id: screen.id, tickets: [] }] } }]) {
+        assert.throws(() => selectedMonitorRequest({ ...selection, ...change }), /选择.*场次.*票档/);
+    }
 });

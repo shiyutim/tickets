@@ -6,6 +6,7 @@ import { platforms, formatTime } from "../services/platforms";
 import UiIcon from "./common/UiIcon.vue";
 
 const platform = ref("dm");
+const accountPlatforms = Object.fromEntries(Object.entries(platforms).filter(([, meta]) => meta.canPurchase));
 const accounts = computed(() => runtime.accounts.items.filter(item => item.platform === platform.value));
 const form = reactive({ id: "", name: "", cookie: "" });
 const showCookie = ref(false);
@@ -31,7 +32,8 @@ function makeDefault(id) {
 <template>
     <section id="account-settings" class="panel settings-panel account-settings">
         <div class="section-heading"><span class="section-icon"><UiIcon name="user" /></span><div><h2>账号与 Cookie</h2><p>保存一次，购票和多个监控共用</p></div></div>
-        <div class="segmented-control" aria-label="管理账号平台"><button v-for="(meta, id) in platforms" :key="id" :class="{ selected: platform === id }" :aria-pressed="platform === id" @click="selectPlatform(id)">{{ meta.name }}</button></div>
+        <div class="segmented-control" role="group" aria-label="管理账号平台"><button v-for="(meta, id) in accountPlatforms" :key="id" :class="{ selected: platform === id }" :aria-pressed="platform === id" @click="selectPlatform(id)">{{ meta.name }}</button></div>
+        <p class="field-hint">猫眼、纷玩岛的登录 Token 请在余票监控页面填写。票星球监控无需 Cookie。</p>
         <div v-if="runtime.accountError" class="notice error" role="alert"><span>{{ runtime.accountError }}</span><button class="text-button" @click="reloadAccounts">重新读取</button></div>
         <div class="account-list">
             <article v-for="account in accounts" :key="account.id" class="account-row">

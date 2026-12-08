@@ -7,6 +7,7 @@ import { damaiCredentials, biliCredentials } from "./credentials";
 import { initSettingTable, changeLogTableName, initLogTable, insert, select, selectAll, settingTableName, logTableName } from "../sql";
 import successAudio from "../assets/success-audio.mp3";
 import { applyTheme } from "./theme";
+import { platforms } from "./platforms";
 import { setWechatEnabled, syncWechatConnection, taskWechatConfig, testWechatNotification as sendWechatTest } from "./wechatSettings";
 import { accountStorageKey, emptyAccounts, loadAccounts, upsertAccount, removeAccount, defaultAccount } from "./accounts";
 import { normalizeSettings, commitSettings, restoreLegacySettings } from "./settings";
@@ -50,8 +51,8 @@ export function errorText(error) { return error instanceof Error ? error.message
 export async function openExternal(url) {
     try {
         const parsed = new URL(url);
-        const allowed = ["damai.cn", "bilibili.com", "github.com"];
-        if (parsed.protocol !== "https:" || !allowed.some(host => parsed.hostname === host || parsed.hostname.endsWith(`.${host}`))) throw new Error("无效的外部链接");
+        const allowed = ["github.com", ...Object.values(platforms).flatMap(platform => platform.domains)];
+        if (parsed.protocol !== "https:" || parsed.username || parsed.password || !allowed.some(host => parsed.hostname === host || parsed.hostname.endsWith(`.${host}`))) throw new Error("无效的外部链接");
         if (desktop) await open(parsed.href);
         else window.open(parsed.href, "_blank", "noopener,noreferrer");
     } catch (error) { Message.error(errorText(error)); }
