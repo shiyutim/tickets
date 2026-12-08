@@ -19,6 +19,8 @@ const meta = platforms[props.platform];
 const isBili = props.platform === "bilibili";
 const biliPurchase = isBili && !props.monitoring;
 const orderStatus = ref("checking");
+const reviewOrderId = ref(null);
+const openingOrderReview = ref(false);
 const orderBlocked = computed(() => biliPurchase && orderStatus.value !== "clear");
 const draftKey = `tickets.${props.monitoring ? "monitor-draft" : "draft"}.${props.platform}`;
 const saved = cleanAccountDraft(readLocal(draftKey, {}));
@@ -104,6 +106,17 @@ async function refreshPendingOrder() {
     try {
         const status = await call("bilibili_order_status");
         if (request !== orderStatusRequest) return;
+        const expectedId = reviewOrderId.value;
+        if (status === "review" && expectedId) {
+            const currentId = await call("bilibili_pending_order_id");
+            if (request !== orderStatusRequest) return;
+            if (reviewOrderId.value === expectedId && currentId !== expectedId) {
+                reviewOrderId.value = null;
+                error.value = "待核对订单已变化，请重新查看官方订单。";
+            }
+        } else if (status !== "review") {
+            reviewOrderId.value = null;
+        }
         orderStatus.value = ["clear", "busy", "review"].includes(status) ? status : "unavailable";
     } catch {
         if (request !== orderStatusRequest) return;
@@ -111,13 +124,26 @@ async function refreshPendingOrder() {
     }
 }
 
-async function acknowledgeOrder() {
-    if (orderStatus.value !== "review") return;
-    let expectedId;
+async function openOrders() {
+    if (!biliPurchase || orderStatus.value !== "review") return openExternal(meta.orders);
+    if (openingOrderReview.value) return;
+    openingOrderReview.value = true;
+    reviewOrderId.value = null;
     try {
-        expectedId = await call("bilibili_pending_order_id");
-    } catch (value) { error.value = errorText(value); await refreshPendingOrder(); return; }
-    if (!expectedId) { await refreshPendingOrder(); return; }
+        const id = await call("bilibili_pending_order_id");
+        if (!id) { await refreshPendingOrder(); return; }
+        reviewOrderId.value = id;
+        error.value = "";
+        await openExternal(meta.orders);
+    } catch (value) {
+        error.value = errorText(value);
+        await refreshPendingOrder();
+    } finally { openingOrderReview.value = false; }
+}
+
+function acknowledgeOrder() {
+    const expectedId = reviewOrderId.value;
+    if (orderStatus.value !== "review" || !expectedId || openingOrderReview.value) return;
     Modal.confirm({
         title: "确认已核对官方订单",
         content: "请先在会员购官方订单页核对订单和待支付情况。确认后只解除本机的待核对状态。",
@@ -126,7 +152,10 @@ async function acknowledgeOrder() {
             try {
                 await call("acknowledge_bilibili_order", { expectedId });
             } catch (value) { error.value = errorText(value); }
-            finally { await refreshPendingOrder(); }
+            finally {
+                if (reviewOrderId.value === expectedId) reviewOrderId.value = null;
+                await refreshPendingOrder();
+            }
         },
     });
 }
@@ -309,13 +338,13 @@ async function start() {
 
 <template>
     <div class="workspace" :class="{ 'bili-workspace': isBili }">
-        <div v-if="!monitoring" class="page-heading"><div><div v-if="!isBili" class="eyebrow">TICKET WORKSPACE <span>/ 01</span></div><h1>{{ meta.name }}<span v-if="isBili" class="heading-suffix">会员购</span><span v-else class="heading-suffix">购票工作台</span></h1><p v-if="!isBili">{{ meta.subtitle }}，为下一场期待做好准备。</p></div><button class="button secondary" @click="openExternal(meta.orders)">我的订单<UiIcon name="launch" /></button></div>
+        <div v-if="!monitoring" class="page-heading"><div><div v-if="!isBili" class="eyebrow">TICKET WORKSPACE <span>/ 01</span></div><h1>{{ meta.name }}<span v-if="isBili" class="heading-suffix">会员购</span><span v-else class="heading-suffix">购票工作台</span></h1><p v-if="!isBili">{{ meta.subtitle }}，为下一场期待做好准备。</p></div><button class="button secondary" @click="openOrders">我的订单<UiIcon name="launch" /></button></div>
         <div v-if="!isBili" class="workflow"><span :class="{ done: project }"><b><UiIcon v-if="project" name="check" /><template v-else>01</template></b>连接账号与活动</span><i></i><span :class="{ current: project, done: ticket }"><b><UiIcon v-if="ticket" name="check" /><template v-else>02</template></b>选择场次与票档</span><i></i><span :class="{ current: ticket, done: running }"><b>03</b>{{ monitoring ? '设置并开始监控' : '确认并开始购票' }}</span></div>
         <div v-if="error" class="notice error" role="alert"><UiIcon name="info" /><span>{{ error }}</span><button aria-label="关闭提示" class="icon-button" @click="error = ''"><UiIcon name="close" /></button></div>
         <div v-if="biliPurchase && !running && orderStatus === 'review'" class="notice error" role="alert">
-            <span>上次提交结果待核对。请在会员购官方订单页核对后确认。</span>
-            <button class="button secondary small" @click="openExternal(meta.orders)">查看官方订单</button>
-            <button class="button secondary small" @click="acknowledgeOrder">我已核对</button>
+            <span>{{ reviewOrderId ? '请核对提交时所用账号的订单和待支付情况。若页面未打开，可在会员购中手动核对。' : '上次提交结果待核对。请点击「查看官方订单」开始核对。' }}</span>
+            <button class="button secondary small" :disabled="openingOrderReview" @click="openOrders">查看官方订单</button>
+            <button class="button secondary small" :disabled="!reviewOrderId || openingOrderReview" @click="acknowledgeOrder">我已核对</button>
             <button class="button secondary small" @click="refreshPendingOrder">刷新状态</button>
         </div>
         <div v-else-if="biliPurchase && !running && orderStatus === 'busy'" class="notice warning" role="status">

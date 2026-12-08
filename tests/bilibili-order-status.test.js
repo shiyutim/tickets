@@ -23,11 +23,12 @@ function workspace(t, { platform = "bilibili", monitoring = false } = {}) {
     let readStatus = async () => shared;
     const scope = effectScope();
     const result = scope.run(() => runInNewContext(
-        setup + "\n({ orderStatus, orderBlocked, refreshPendingOrder, acknowledgeOrder, start, error })",
+        setup + "\n({ orderStatus, orderBlocked, refreshPendingOrder, openOrders, acknowledgeOrder, start, error })",
         {
             computed, nextTick, reactive, ref, watch, runtime, window: events, desktop: true,
             defineProps: () => ({ platform, monitoring }), defineEmits: () => () => {},
-            platforms: { bilibili: {}, dm: {} },
+            platforms: { bilibili: { orders: "https://show.bilibili.com/platform/orderList.html" }, dm: {} },
+            openExternal: async url => { calls.push({ command: "openExternal", url }); },
             readLocal: (_, fallback) => fallback, cleanAccountDraft: value => value,
             saveLocal: () => {}, currentTask: () => null, isActive: () => false,
             resolveAccount: () => null, proxyAccount: () => ({}), projectId: () => "",
@@ -119,11 +120,56 @@ test("latest status wins, read failures keep purchase blocked, and manual refres
     assert.equal(view.orderBlocked.value, false);
 });
 
+test("returning from the official order list cannot acknowledge a different submission", async t => {
+    const view = workspace(t);
+    view.setMarker("A");
+    view.hooks.mount();
+    await flush();
+    await view.acknowledgeOrder();
+    assert.equal(view.dialogs.length, 0);
+    assert.match(descriptor.template.content, /@click="openOrders">查看官方订单<\/button>/);
+    await view.openOrders();
+    assert.deepEqual(view.calls.slice(-2), [
+        { command: "bilibili_pending_order_id", args: undefined },
+        { command: "openExternal", url: "https://show.bilibili.com/platform/orderList.html" },
+    ]);
+
+    view.setMarker("B");
+    view.focus();
+    await flush();
+    await view.acknowledgeOrder();
+    assert.equal(view.dialogs.length, 0);
+    assert.equal(view.orderStatus.value, "review");
+    assert.match(view.error.value, /重新查看官方订单/);
+
+    await view.openOrders();
+    await view.acknowledgeOrder();
+    await view.dialogs[0].onOk();
+    assert.equal(view.orderStatus.value, "clear");
+    assert.deepEqual(view.calls.filter(call => call.command === "acknowledge_bilibili_order")
+        .map(call => call.args.expectedId), ["B"]);
+});
+
+test("a marker replaced before confirmation is checked against the original review", async t => {
+    const view = workspace(t);
+    view.setMarker("A");
+    view.hooks.mount();
+    await flush();
+    await view.openOrders();
+    view.setMarker("B");
+    await view.acknowledgeOrder();
+    await view.dialogs[0].onOk();
+    assert.match(view.error.value, /stale marker/);
+    assert.equal(view.orderStatus.value, "review");
+    assert.equal(view.calls.find(call => call.command === "acknowledge_bilibili_order").args.expectedId, "A");
+});
+
 test("refreshing the shared status never changes the marker captured by an old dialog", async t => {
     const view = workspace(t);
     view.setMarker("A");
     view.hooks.mount();
     await flush();
+    await view.openOrders();
     await view.acknowledgeOrder();
     await view.acknowledgeOrder();
     await view.dialogs[0].onOk();

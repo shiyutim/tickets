@@ -318,18 +318,19 @@ fn order_code(response: &Value) -> Option<i64> {
     Some(code)
 }
 
-fn contains_default_bbr(response: &Value) -> bool {
+fn message_contains(response: &Value, hints: &[&str]) -> bool {
     ["msg", "message"].iter().any(|key| {
         response[*key]
             .as_str()
-            .is_some_and(|message| message.contains("defaultBBR"))
+            .is_some_and(|message| hints.iter().any(|hint| message.contains(hint)))
     })
 }
 
 fn requires_review(response: &Value) -> bool {
-    let message = string(first(response, &["msg", "message"]));
-    contains_default_bbr(response)
-        || [
+    message_contains(
+        response,
+        &[
+            "defaultBBR",
             "限购",
             "未支付",
             "重复下单",
@@ -338,16 +339,11 @@ fn requires_review(response: &Value) -> bool {
             "请验证",
             "风控",
             "登录",
-        ]
-        .iter()
-        .any(|hint| message.contains(hint))
+        ],
+    )
 }
 
-pub fn created_order(response: &Value) -> Option<String> {
-    if order_code(response) != Some(0) || response["success"] == false || requires_review(response)
-    {
-        return None;
-    }
+fn order_id(response: &Value) -> Option<String> {
     let fields = ["orderId", "order_id"];
     let data = &response["data"];
     let id = string(first(data, &fields));
@@ -360,33 +356,74 @@ pub fn created_order(response: &Value) -> Option<String> {
     (id.bytes().all(|b| b.is_ascii_digit()) && id.bytes().any(|b| b != b'0')).then_some(id)
 }
 
+pub fn created_order(response: &Value) -> Option<String> {
+    if order_code(response) != Some(0) || response["success"] == false || requires_review(response)
+    {
+        return None;
+    }
+    order_id(response)
+}
+
+fn order_detail_url(id: &str) -> String {
+    format!("{SHOW}/platform/orderDetail.html?order_id={id}")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OrderAction {
+    Terminal(i64, String),
+    Unpaid(String),
+    Unknown,
+}
+
+impl OrderAction {
+    fn finish(self, guard: &mut SubmissionGuard, page: &str) -> Result<Outcome, String> {
+        Ok(match self {
+            Self::Terminal(code, message) => {
+                guard.confirmed()?;
+                Outcome::action(message, terminal_action_url(code, page).into())
+            }
+            Self::Unpaid(id) => Outcome::action(
+                "已有未支付订单，请前往订单详情核对并处理，再手动确认已核对",
+                order_detail_url(&id),
+            ),
+            Self::Unknown => Outcome::action(CHECK_ORDER, ORDERS.into()),
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Submission {
     Created(String),
     Rejected,
-    NeedsAction(i64, String),
-    Unknown,
+    Stop(OrderAction),
 }
 
 fn submission_result(result: Result<Value, String>) -> Submission {
     let Ok(response) = result else {
-        return Submission::Unknown;
+        return Submission::Stop(OrderAction::Unknown);
     };
-    if contains_default_bbr(&response) {
-        return Submission::Unknown;
+    if message_contains(&response, &["defaultBBR"]) {
+        return Submission::Stop(OrderAction::Unknown);
     }
     if let Some(id) = created_order(&response) {
         return Submission::Created(id);
     }
-    if response.get("success").is_some_and(|value| value != &false)
-        || !first(&response["data"], &["orderId", "order_id"]).is_null()
-    {
-        return Submission::Unknown;
+    if response.get("success").is_some_and(|value| value != &false) {
+        return Submission::Stop(OrderAction::Unknown);
     }
-    match order_code(&response) {
+    let code = order_code(&response);
+    if !first(&response["data"], &["orderId", "order_id"]).is_null() {
+        return match (code, order_id(&response)) {
+            (Some(100048), Some(id)) => Submission::Stop(OrderAction::Unpaid(id)),
+            _ => Submission::Stop(OrderAction::Unknown),
+        };
+    }
+    match code {
         Some(100009) if !requires_review(&response) => Submission::Rejected,
-        Some(code) if is_terminal(code) => Submission::NeedsAction(code, message(&response)),
-        _ => Submission::Unknown,
+        Some(code) if is_terminal(code) => {
+            Submission::Stop(OrderAction::Terminal(code, message(&response)))
+        }
+        _ => Submission::Stop(OrderAction::Unknown),
     }
 }
 
@@ -498,7 +535,7 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
             let response = guard.start(|| http::json_with_user_agent(request, &user_agent))?;
             match submission_result(response.await) {
                 Submission::Created(order_id) => {
-                    let url = format!("{SHOW}/platform/orderDetail.html?order_id={order_id}");
+                    let url = order_detail_url(&order_id);
                     context.report(
                         "running",
                         "订单已创建，正在确认支付入口",
@@ -526,14 +563,7 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
                         order_url: Some(url),
                     });
                 }
-                Submission::NeedsAction(code, message) => {
-                    guard.confirmed()?;
-                    return Ok(Outcome::action(
-                        message,
-                        terminal_action_url(code, &page).into(),
-                    ));
-                }
-                Submission::Unknown => return Ok(Outcome::action(CHECK_ORDER, ORDERS.into())),
+                Submission::Stop(action) => return action.finish(&mut guard, &page),
                 Submission::Rejected => {
                     guard.confirmed()?;
                     last_error = "库存不足".into();
@@ -610,7 +640,7 @@ mod tests {
     fn submission_only_releases_the_gate_for_recognized_results() {
         assert_eq!(
             submission_result(Err("mock timeout".into())),
-            Submission::Unknown
+            Submission::Stop(OrderAction::Unknown)
         );
         for response in [
             json!({"code":42}),
@@ -620,7 +650,10 @@ mod tests {
             json!({"code":100009,"msg":"请验证账号"}),
             json!({"code":100009,"data":{"order_id":1}}),
         ] {
-            assert_eq!(submission_result(Ok(response)), Submission::Unknown);
+            assert_eq!(
+                submission_result(Ok(response)),
+                Submission::Stop(OrderAction::Unknown)
+            );
         }
         assert_eq!(
             submission_result(Ok(json!({"code":100009}))),
@@ -628,12 +661,77 @@ mod tests {
         );
         assert!(matches!(
             submission_result(Ok(json!({"code":100044}))),
-            Submission::NeedsAction(100044, _)
+            Submission::Stop(OrderAction::Terminal(100044, _))
         ));
         assert_eq!(
             submission_result(Ok(json!({"code":0,"data":{"order_id":1}}))),
             Submission::Created("1".into())
         );
+    }
+
+    #[test]
+    fn review_actions_keep_the_submission_pending() {
+        let path =
+            std::env::temp_dir().join(format!("tickets-bili-review-{}", uuid::Uuid::new_v4()));
+        let unpaid_url = "https://show.bilibili.com/platform/orderDetail.html?order_id=123";
+        for (response, url) in [
+            (
+                json!({"code":100009,"msg":"库存不足","message":"已有未支付订单"}),
+                ORDERS,
+            ),
+            (
+                json!({"code":100009,"msg":"请验证","message":"库存不足"}),
+                ORDERS,
+            ),
+            (
+                json!({"code":0,"msg":"OK","message":"重复下单","data":{"orderId":123}}),
+                ORDERS,
+            ),
+            (json!({"errno":100048,"data":{"order_id":123}}), unpaid_url),
+            (
+                json!({"code":"100048","success":false,"msg":"已有未支付订单","data":{"orderId":"123","order_id":123}}),
+                unpaid_url,
+            ),
+            (
+                json!({"code":100048,"msg":"已创建","message":"defaultBBR","data":{"orderId":123}}),
+                ORDERS,
+            ),
+            (
+                json!({"code":100048,"success":true,"data":{"orderId":123}}),
+                ORDERS,
+            ),
+            (
+                json!({"code":100048,"errno":0,"data":{"orderId":123}}),
+                ORDERS,
+            ),
+            (
+                json!({"code":100048,"data":{"orderId":123,"order_id":456}}),
+                ORDERS,
+            ),
+            (json!({"code":100048,"data":{"order_id":"000"}}), ORDERS),
+        ] {
+            let mut guard = SubmissionGuard::reserve(&path).unwrap();
+            let response = guard.start(|| Ok(response)).unwrap();
+            let Submission::Stop(action) = submission_result(response) else {
+                panic!("expected a review action");
+            };
+            let outcome = action.finish(&mut guard, "project").unwrap();
+            assert_eq!(outcome.status, "needs_action");
+            assert_eq!(outcome.order_url.as_deref(), Some(url));
+            if url == unpaid_url {
+                assert!(outcome.message.contains("已有未支付订单"));
+            } else {
+                assert_eq!(outcome.message, CHECK_ORDER);
+            }
+            drop(guard);
+            assert_eq!(
+                SubmissionGuard::reserve(&path).err().as_deref(),
+                Some(CHECK_ORDER)
+            );
+            let id = SubmissionGuard::pending_id(&path).unwrap().unwrap();
+            SubmissionGuard::acknowledge(&path, &id).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -647,7 +745,7 @@ mod tests {
             (&[100003, 100048, 100079][..], ORDERS),
         ] {
             for &code in codes {
-                let Submission::NeedsAction(actual_code, _) =
+                let Submission::Stop(OrderAction::Terminal(actual_code, _)) =
                     submission_result(Ok(json!({"code":code})))
                 else {
                     panic!("expected terminal action for {code}");
@@ -675,7 +773,7 @@ mod tests {
                     assert!(requires_review(&response), "{response}");
                     assert_eq!(
                         submission_result(Ok(response.clone())),
-                        Submission::Unknown,
+                        Submission::Stop(OrderAction::Unknown),
                         "{response}"
                     );
                 }
@@ -687,7 +785,10 @@ mod tests {
             "data": {"order_id": 42}
         });
         assert_eq!(created_order(&response), None);
-        assert_eq!(submission_result(Ok(response)), Submission::Unknown);
+        assert_eq!(
+            submission_result(Ok(response)),
+            Submission::Stop(OrderAction::Unknown)
+        );
     }
 
     #[test]
